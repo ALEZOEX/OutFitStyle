@@ -5,10 +5,10 @@ import "outfitstyle/server/internal/core/domain"
 // Item представляет предмет одежды из БД для передачи в ML сервис
 type Item struct {
 	ID          string `json:"id"`
-	Category    string `json:"category"`     // "upper", "lower", "footwear", "outerwear", "accessory"
-	Subcategory string `json:"subcategory"`  // "tshirt", "jeans", "sneakers", etc.
-	BaseColour  string `json:"base_colour"`  // базовый цвет
-	Name        string `json:"name"`         // название предмета
+	Category    string `json:"category"`    // "upper", "lower", "footwear", "outerwear", "accessory"
+	Subcategory string `json:"subcategory"` // "tshirt", "jeans", "sneakers", etc.
+	BaseColour  string `json:"base_colour"` // базовый цвет
+	Name        string `json:"name"`        // название предмета
 }
 
 // GenerateRecommendationRequest структура запроса для генерации рекомендации
@@ -17,7 +17,7 @@ type GenerateRecommendationRequest struct {
 	RequestID       string            `json:"request_id"`
 	UserID          string            `json:"user_id"`
 	ItemsByCategory map[string][]Item `json:"items_by_category"` // предметы по категориям
-	Context         map[string]any    `json:"context"`            // погода и контекст
+	Context         map[string]any    `json:"context"`           // погода и контекст
 }
 
 // GenerateRecommendationResponse структура ответа для генерации рекомендации
@@ -53,19 +53,19 @@ type TZMLContext struct {
 }
 
 type TZMLUserPreferences struct {
-	PreferredStyles        []string `json:"preferred_styles"`
-	AvoidStyles            []string `json:"avoid_styles"`
-	ColorPreferences       []string `json:"color_preferences"`
-	AvoidColors            []string `json:"avoid_colors"`
-	PreferredCategories    []string `json:"preferred_categories"`
+	PreferredStyles        []string `json:"preferred_styles,omitempty"`
+	AvoidStyles            []string `json:"avoid_styles,omitempty"`
+	ColorPreferences       []string `json:"color_preferences,omitempty"`
+	AvoidColors            []string `json:"avoid_colors,omitempty"`
+	PreferredCategories    []string `json:"preferred_categories,omitempty"`
 	TemperatureSensitivity int      `json:"temperature_sensitivity"`
 }
 
 type TZMLUserHistory struct {
-	RecentItems       []domain.ID        `json:"recent_items"`
-	HighlyRatedItems  []domain.ID        `json:"highly_rated_items"`
-	LowRatedItems     []domain.ID        `json:"low_rated_items"`
-	StyleDistribution map[string]float64 `json:"style_distribution"`
+	RecentItems       []domain.ID        `json:"recent_items,omitempty"`
+	HighlyRatedItems  []domain.ID        `json:"highly_rated_items,omitempty"`
+	LowRatedItems     []domain.ID        `json:"low_rated_items,omitempty"`
+	StyleDistribution map[string]float64 `json:"style_distribution,omitempty"`
 }
 
 type TZMLCandidate struct {

@@ -278,7 +278,12 @@ func (s *FallbackRecommendationService) temperatureMatchScore(temp float64, c do
 			if deviation >= 30 {
 				return 0.0
 			}
-			return 1.0 - (deviation / 30.0)
+			// Затухание начинается с оценки на ближайшей границе.
+			edgeScore := 0.85
+			if minT == maxT {
+				edgeScore = 1.0
+			}
+			return edgeScore * (1.0 - deviation/30.0)
 		}
 	}
 

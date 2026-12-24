@@ -49,6 +49,7 @@ func (h *RecommendationHandler) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("", h.Create).Methods(http.MethodPost)
 	r.HandleFunc("", h.List).Methods(http.MethodGet)
 
+	r.HandleFunc("/by-city", h.GetRecommendations).Methods(http.MethodGet)
 	r.HandleFunc("/favorites", h.Favorites).Methods(http.MethodGet)
 	r.HandleFunc("/{id}", h.Get).Methods(http.MethodGet)
 	r.HandleFunc("/{id}", h.Delete).Methods(http.MethodDelete)
@@ -56,9 +57,6 @@ func (h *RecommendationHandler) RegisterRoutes(r *mux.Router) {
 	r.HandleFunc("/{id}/rate", h.Rate).Methods(http.MethodPost)
 	r.HandleFunc("/{id}/favorite", h.Favorite).Methods(http.MethodPost)
 	r.HandleFunc("/{id}/regenerate", h.Regenerate).Methods(http.MethodPost)
-
-	// Endpoint for the GetRecommendations use case
-	r.HandleFunc("/by-city", h.GetRecommendations).Methods(http.MethodGet)
 }
 
 // @Summary Create recommendation
@@ -90,13 +88,6 @@ func (h *RecommendationHandler) Create(w http.ResponseWriter, r *http.Request) {
 		resp.Error(w, http.StatusBadRequest, errors.New("invalid body"))
 		return
 	}
-
-	h.log.Info("📦 [RECOMMENDATION] Request body",
-		zap.Any("latitude", req.Latitude),
-		zap.Any("longitude", req.Longitude),
-		zap.Any("occasion", req.Occasion),
-		zap.Any("location", req.Location),
-	)
 
 	// Validate input data
 	v := validation.NewValidator()
@@ -131,11 +122,9 @@ func (h *RecommendationHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.log.Error("❌ [RECOMMENDATION] Failed to create recommendation",
 			zap.Error(err),
-			zap.String("error_msg", err.Error()),
 			zap.String("user_id", userID.String()),
 		)
-		// Временно: возвращаем реальную ошибку для отладки
-		resp.Error(w, http.StatusInternalServerError, errors.New(err.Error()))
+		resp.Error(w, http.StatusInternalServerError, errors.New("failed to create recommendation"))
 		return
 	}
 
@@ -436,7 +425,6 @@ func (h *RecommendationHandler) GetRecommendations(w http.ResponseWriter, r *htt
 		"recommendation": result.Recommendation,
 	})
 }
-
 
 // Delete godoc
 // @Summary Delete recommendation

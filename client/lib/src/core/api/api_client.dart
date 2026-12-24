@@ -3,32 +3,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:outfitstyle_client/src/core/api/api_config.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+
 import 'dart:developer' as developer;
+
 import '../../utils/logger.dart';
 import 'web_token_storage_selector.dart';
 import 'web_token_helper_selector.dart';
 
-/// Получение access_token из localStorage (только для Web)
-/// SharedPreferences на Web может быть не инициализирован вовремя
-String? _getAccessTokenFromLocalStorage() {
-  final token = getAccessTokenFromLocalStorage();
-  if (token != null && token.isNotEmpty) {
-    final timestamp = DateTime.now().toIso8601String();
-    developer.log(
-      '[$timestamp] [ApiClient] ✅ Token read from localStorage (${token.length} chars)',
-      name: 'ApiClient',
-    );
-  }
-  return token;
-}
-
 /// ApiClient — HTTP клиент для авторизованных запросов
 ///
-/// Авторизация работает через Firebase ID Token
-/// Токен получается динамически перед каждым запросом через getIdToken()
-///
-/// Для web: cookie отправляется автоматически (withCredentials: true)
-/// Для mobile: cookie jar не требуется (используется Bearer token)
+/// Сначала используем токен сервера. При его отсутствии запрашиваем Firebase ID Token.
 class ApiClient {
   late final Dio _dio;
   final SharedPreferences? _sharedPreferences;
@@ -51,13 +35,7 @@ class ApiClient {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
-          final timestamp = DateTime.now().toIso8601String();
           final path = options.path;
-
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 1] START processing: ${options.method} ${options.path}',
-            name: 'ApiClient',
-          );
 
           // Skip Authorization header for public endpoints
           if (!path.contains('/auth/login') &&
@@ -66,163 +44,22 @@ class ApiClient {
               !path.contains('/auth/reset-password') &&
               !path.contains('/auth/google') &&
               !path.contains('/auth/verify-reset-code')) {
-            String? accessToken;
-
-            // 🔑 DEBUG LOGS
-            developer.log(
-              '🔑 [AUTH DEBUG] ============== REQUEST START ==============',
-              name: 'AuthDebug',
-            );
-            developer.log(
-              '🔑 [AUTH DEBUG] Path: ${options.method} ${options.path}',
-              name: 'AuthDebug',
-            );
-
-            // 🔑 КРИТИЧНО: На Web читаем ТОЛЬКО из localStorage (SharedPreferences не работает)
-            if (kIsWeb) {
-              accessToken = _getAccessTokenFromLocalStorage();
-              if (accessToken != null && accessToken.isNotEmpty) {
-                developer.log(
-                  '🔑 [AUTH DEBUG] ✅ Token read from localStorage (Web)',
-                  name: 'AuthDebug',
-                );
-              }
-            } else {
-              // Mobile/Desktop: читаем из SharedPreferences
-              accessToken = _sharedPreferences?.getString('access_token');
-            }
-
-            if (accessToken != null && accessToken.isNotEmpty) {
-              // Определяем тип токена по структуре JWT (xxx.xxx.xxx)
-              final tokenParts = accessToken.split('.');
-              final isJwt = tokenParts.length == 3;
-
-              // 🔑 DEBUG: Детальная информация о токене
-              developer.log(
-                '🔑 [AUTH DEBUG] ✅ Backend Access Token найден',
-                name: 'AuthDebug',
-              );
-              developer.log(
-                '🔑 [AUTH DEBUG] Длина: ${accessToken.length} символов',
-                name: 'AuthDebug',
-              );
-              developer.log(
-                '🔑 [AUTH DEBUG] JWT формат: $isJwt',
-                name: 'AuthDebug',
-              );
-              developer.log(
-                '🔑 [AUTH DEBUG] Preview: ${accessToken.substring(0, accessToken.length > 50 ? 50 : accessToken.length)}...',
-                name: 'AuthDebug',
-              );
-
-              // Backend Access Token всегда приоритетнее Firebase ID Token
-              developer.log(
-                '🔑 [AUTH DEBUG] ✅ ИСПОЛЬЗУЕМ Backend JWT Access Token (приоритет)',
-                name: 'AuthDebug',
-              );
-            } else {
-              // Приоритет 2: Firebase ID Token (fallback для совместимости)
-              developer.log(
-                '🔑 [AUTH DEBUG] ⚠️ Backend Access Token НЕ найден в SharedPreferences',
-                name: 'AuthDebug',
-              );
-              developer.log(
-                '🔑 [AUTH DEBUG] Пытаемся получить Firebase ID Token...',
-                name: 'AuthDebug',
-              );
-
+            var accessToken = kIsWeb
+                ? getAccessTokenFromLocalStorage()
+                : _sharedPreferences?.getString('access_token');
+            if (accessToken == null || accessToken.isEmpty) {
               try {
-                final user = _firebaseAuth.currentUser;
-                developer.log(
-                  '🔑 [AUTH DEBUG] Firebase currentUser: ${user != null ? "UID=${user.uid}" : "NULL"}',
-                  name: 'AuthDebug',
-                );
-
-                if (user != null) {
-                  accessToken = await user.getIdToken(true);
-                  developer.log(
-                    '🔑 [AUTH DEBUG] Firebase ID Token получен: ${accessToken != null ? "${accessToken.length} символов" : "NULL"}',
-                    name: 'AuthDebug',
-                  );
-
-                  if (accessToken != null && accessToken.isNotEmpty) {
-                    // Проверяем, что это Firebase ID Token (не JWT backend)
-                    final tokenParts = accessToken.split('.');
-                    final isFirebaseToken = tokenParts.length == 3;
-
-                    developer.log(
-                      '🔑 [AUTH DEBUG] ⚠️ ИСПОЛЬЗУЕМ Firebase ID Token (fallback)',
-                      name: 'AuthDebug',
-                    );
-                    developer.log(
-                      '🔑 [AUTH DEBUG] Firebase Token preview: ${accessToken.substring(0, accessToken.length > 50 ? 50 : accessToken.length)}...',
-                      name: 'AuthDebug',
-                    );
-                    developer.log(
-                      '🔑 [AUTH DEBUG] Token structure: parts=${tokenParts.length}, isFirebase=$isFirebaseToken',
-                      name: 'AuthDebug',
-                    );
-
-                    // 🔴 WARNING: Если это Firebase ID Token, backend может вернуть 401
-                    if (accessToken.length > 1000) {
-                      developer.log(
-                        '🔑 [AUTH DEBUG] 🔴 WARNING: Токен >1000 символов - это Firebase ID Token, а не backend JWT!',
-                        name: 'AuthDebug',
-                      );
-                      developer.log(
-                        '🔑 [AUTH DEBUG] 🔴 Рекомендуется проверить, что /api/v1/auth/google вернул JWT токен',
-                        name: 'AuthDebug',
-                      );
-                    }
-                  }
-                }
-              } catch (e) {
-                developer.log(
-                  '🔑 [AUTH DEBUG] ❌ ERROR получения Firebase ID Token: $e',
-                  name: 'AuthDebug',
-                );
-                AppLogger.error(
-                  '[$timestamp] [ApiClient] Ошибка получения Firebase ID Token: $e',
+                accessToken = await _firebaseAuth.currentUser?.getIdToken(true);
+              } catch (_) {
+                AppLogger.warning(
+                  '[ApiClient] Ошибка получения Firebase ID Token',
                 );
               }
             }
-
-            // Устанавливаем Authorization header
             if (accessToken != null && accessToken.isNotEmpty) {
               options.headers['Authorization'] = 'Bearer $accessToken';
-              developer.log(
-                '🔑 [AUTH DEBUG] ✅ Authorization header SET (Bearer ${accessToken.length} chars)',
-                name: 'AuthDebug',
-              );
-            } else {
-              developer.log(
-                '🔑 [AUTH DEBUG] ❌ WARNING: Токен не найден',
-                name: 'AuthDebug',
-              );
-              AppLogger.warning(
-                '[$timestamp] [ApiClient] Запрос без токена: ${options.method} ${options.path}',
-              );
             }
-
-            developer.log(
-              '🔑 [AUTH DEBUG] Final headers: ${options.headers}',
-              name: 'AuthDebug',
-            );
-            developer.log(
-              '🔑 [AUTH DEBUG] ============== REQUEST END ==============',
-              name: 'AuthDebug',
-            );
-          } else {
-            developer.log(
-              '[$timestamp] [ApiClient] [Interceptor 1] Public endpoint detected: ${options.path}, skipping Authorization header',
-              name: 'ApiClient',
-            );
           }
-
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 1] END processing, calling handler.next()',
-            name: 'ApiClient',
-          );
           return handler.next(options);
         },
         onError: (DioException err, ErrorInterceptorHandler handler) async {
@@ -233,7 +70,6 @@ class ApiClient {
             '[$timestamp] [ApiClient] [Interceptor 1 onError] DioException caught: ${err.type} ${err.requestOptions.path} - $statusCode',
             name: 'ApiClient',
             level: 1000,
-            error: err,
           );
 
           // Авто-очистка токена при 401 Unauthorized
@@ -256,148 +92,37 @@ class ApiClient {
       ),
     );
 
-    // Interceptor 2: Сохранение токенов из response (auth endpoints)
-    // Критично: должен выполняться ДО interceptor'а авторизации
+    // Сохраняем токены только для ответов на запросы авторизации.
     _dio.interceptors.add(
       InterceptorsWrapper(
-        onResponse: (Response response, ResponseInterceptorHandler handler) async {
-          final timestamp = DateTime.now().toIso8601String();
+        onResponse: (response, handler) async {
           final path = response.requestOptions.path;
-
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 2] ╔═══════════════════════════════════════════',
-            name: 'ApiClient',
-          );
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 2] HTTP Response: ${response.statusCode} ${response.requestOptions.path}',
-            name: 'ApiClient',
-          );
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 2] Response data type: ${response.data.runtimeType}',
-            name: 'ApiClient',
-          );
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 2] Response data: ${response.data}',
-            name: 'ApiClient',
-          );
-
-          // Извлекаем токены только из auth endpoints
-          if (path.contains('/auth/login') ||
-              path.contains('/auth/register') ||
-              path.contains('/auth/google') ||
-              path.contains('/auth/refresh')) {
-            developer.log(
-              '[$timestamp] [ApiClient] [Interceptor 2] Auth endpoint detected, extracting tokens...',
-              name: 'ApiClient',
-            );
-
-            final data = response.data;
-            if (data is Map) {
-              developer.log(
-                '[$timestamp] [ApiClient] [Interceptor 2] Data is Map, checking for tokens...',
-                name: 'ApiClient',
-              );
-
-              final tokens = data['tokens'] as Map?;
-              if (tokens != null) {
-                developer.log(
-                  '[$timestamp] [ApiClient] [Interceptor 2] Tokens map found!',
-                  name: 'ApiClient',
+          final data = response.data;
+          if (data is Map &&
+              (path.contains('/auth/login') ||
+                  path.contains('/auth/register') ||
+                  path.contains('/auth/google') ||
+                  path.contains('/auth/refresh'))) {
+            final tokens = data['tokens'];
+            if (tokens is Map) {
+              final accessToken = tokens['access_token'];
+              final refreshToken = tokens['refresh_token'];
+              if (accessToken is String && accessToken.isNotEmpty) {
+                await _sharedPreferences?.setString(
+                  'access_token',
+                  accessToken,
                 );
-
-                final accessToken = tokens['access_token'] as String?;
-                final refreshToken = tokens['refresh_token'] as String?;
-
-                if (accessToken != null && accessToken.isNotEmpty) {
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] ✅ ACCESS TOKEN найден (${accessToken.length} chars)',
-                    name: 'ApiClient',
-                  );
-
-                  _sharedPreferences?.setString('access_token', accessToken);
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] ✅ ACCESS TOKEN сохранён в SharedPreferences',
-                    name: 'ApiClient',
-                  );
-
-                  // 🔑 КРИТИЧНО: На Web сохраняем в localStorage
-                  if (kIsWeb) {
-                    saveTokenToLocalStorage(accessToken);
-                    developer.log(
-                      '[$timestamp] [ApiClient] [Interceptor 2] ✅ Token saved to localStorage (Web)',
-                      name: 'ApiClient',
-                    );
-
-                    // Верификация сразу после сохранения
-                    await Future.delayed(const Duration(milliseconds: 50));
-                    final savedToken = getAccessTokenFromLocalStorage();
-                    if (savedToken != null && savedToken.isNotEmpty) {
-                      developer.log(
-                        '[$timestamp] [ApiClient] [Interceptor 2] ✅ VERIFICATION: Token verified in localStorage (${savedToken.length} chars)',
-                        name: 'ApiClient',
-                      );
-                    } else {
-                      developer.log(
-                        '[$timestamp] [ApiClient] [Interceptor 2] ❌ ERROR: Token NOT found in localStorage after save!',
-                        name: 'ApiClient',
-                        level: 1000,
-                      );
-                    }
-                  }
-
-                  // 🔑 DEBUG: Верификация типа токена
-                  final tokenParts = accessToken.split('.');
-                  final isJwt = tokenParts.length == 3;
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] 🔑 Token type: JWT=$isJwt, parts=${tokenParts.length}',
-                    name: 'ApiClient',
-                  );
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] 🔑 Token preview: ${accessToken.substring(0, accessToken.length > 50 ? 50 : accessToken.length)}...',
-                    name: 'ApiClient',
-                  );
-                } else {
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] ❌ WARNING: access_token is null or empty',
-                    name: 'ApiClient',
-                  );
-                }
-
-                if (refreshToken != null && refreshToken.isNotEmpty) {
-                  _sharedPreferences?.setString('refresh_token', refreshToken);
-                  developer.log(
-                    '[$timestamp] [ApiClient] [Interceptor 2] ✅ REFRESH TOKEN сохранён из response (${refreshToken.length} chars)',
-                    name: 'ApiClient',
-                  );
-                }
-              } else {
-                developer.log(
-                  '[$timestamp] [ApiClient] [Interceptor 2] ❌ WARNING: tokens map not found in response',
-                  name: 'ApiClient',
+                if (kIsWeb) saveTokenToLocalStorage(accessToken);
+              }
+              if (refreshToken is String && refreshToken.isNotEmpty) {
+                await _sharedPreferences?.setString(
+                  'refresh_token',
+                  refreshToken,
                 );
               }
-            } else {
-              developer.log(
-                '[$timestamp] [ApiClient] [Interceptor 2] ❌ WARNING: response.data is not a Map',
-                name: 'ApiClient',
-              );
             }
-          } else {
-            developer.log(
-              '[$timestamp] [ApiClient] [Interceptor 2] Non-auth endpoint, skipping token extraction',
-              name: 'ApiClient',
-            );
           }
-
-          developer.log(
-            '[$timestamp] [ApiClient] [Interceptor 2] ╚═══════════════════════════════════════════',
-            name: 'ApiClient',
-          );
-
           return handler.next(response);
-        },
-        onRequest: (options, handler) {
-          return handler.next(options);
         },
         onError: (DioException err, ErrorInterceptorHandler handler) async {
           final timestamp = DateTime.now().toIso8601String();
@@ -431,7 +156,9 @@ class ApiClient {
       _firebaseAuth = firebaseAuth ?? FirebaseAuth.instance;
 
   String _normalizePath(String path) {
-    return path.startsWith('/') ? path.substring(1) : path;
+    if (path.startsWith('http://') || path.startsWith('https://')) return path;
+    final relative = path.replaceFirst(RegExp(r'^/+'), '');
+    return _dio.options.baseUrl.endsWith('/') ? relative : '/$relative';
   }
 
   // GET-запрос
@@ -449,14 +176,9 @@ class ApiClient {
 
   // POST-запрос
   Future<Response> post(String path, {dynamic data}) async {
-    AppLogger.info('[ApiClient] POST $path, data: $data');
     try {
-      final response = await _dio.post(_normalizePath(path), data: data);
-      AppLogger.info('[ApiClient] POST response: ${response.statusCode}');
-      AppLogger.info('[ApiClient] POST response data: ${response.data}');
-      return response;
+      return await _dio.post(_normalizePath(path), data: data);
     } on DioException catch (e) {
-      AppLogger.error('[ApiClient] POST error: ${e.message}, response: ${e.response?.data}', e);
       throw mapError(e);
     }
   }

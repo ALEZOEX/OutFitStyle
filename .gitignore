@@ -96,7 +96,11 @@ ml-service/__pycache__/
 ml-service/.pytest_cache/
 ml-service/.ruff_cache/
 ml-service/htmlcov/
-ml-service/.coverage*
+/server/bin/
+/ml-service/.hypothesis/
+/ml-service/catboost_info/
+/ml-service/.coverage
+/ml-service/.coverage.*
 ml-service/coverage.xml
 
 # OS generated files

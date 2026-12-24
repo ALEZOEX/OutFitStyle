@@ -34,7 +34,7 @@ go run ./cmd/outfit-demo -exclude ботинки
 
 1. [Клиент Flutter](client/) использует Riverpod для управления состоянием. Зависимости перечислены в [pubspec.yaml](client/pubspec.yaml).
 2. В [RecommendationService.Create](server/internal/core/application/services/recommendation_service.go) можно проследить, как Go API обрабатывает запрос на подбор. Метод `Regenerate` отвечает за повторный подбор.
-3. [Python-сервис на FastAPI](ml-service/api/main.py) принимает запросы на ранжирование по пути `POST /api/rank`. Проверки состояния доступны по `GET /health` и `GET /ready`.
+3. [Python-сервис на FastAPI](ml-service/api/main.py) принимает запросы на ранжирование по пути `POST /api/v1/rank`. Проверки состояния доступны по `GET /health` и `GET /ready`.
 4. Если ранжирование через ML завершается ошибкой, метод `rankLiteOrFallback` обращается к [резервному алгоритму](server/internal/core/application/services/fallback_recommendation_service.go). В [тестах](server/internal/core/application/services/fallback_recommendation_service_test.go) есть примеры для дождя и холода, а также проверка исключённых вещей.
 
 ## Тесты

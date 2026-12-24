@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../recommendations/presentation/providers/recommendations_provider.dart';
+
 import 'package:outfitstyle_client/src/presentation/providers/weather_provider.dart';
 import 'package:outfitstyle_client/src/presentation/providers/user_location_provider.dart';
 import 'package:outfitstyle_client/src/ui/widgets/weather_card.dart';
@@ -11,6 +12,16 @@ import 'package:outfitstyle_client/src/ui/containers/glass_container.dart';
 import 'package:outfitstyle_client/src/ui/widgets/max_width_container.dart';
 import 'package:outfitstyle_client/src/domain/entities/outfit_recommendation.dart';
 import 'package:outfitstyle_client/src/theme/app_theme.dart';
+
+Future<void> _refreshOutfit(WidgetRef ref) async {
+  final location = ref.read(userLocationProvider);
+  await ref
+      .read(recommendationsProvider.notifier)
+      .generateRecommendation(
+        latitude: location.latitude,
+        longitude: location.longitude,
+      );
+}
 
 class HomeScreen extends ConsumerWidget {
   const HomeScreen({super.key});
@@ -25,13 +36,15 @@ class HomeScreen extends ConsumerWidget {
       )),
     );
     final recommendationsState = ref.watch(recommendationsProvider);
-    final todayRecommendation = ref.watch(recommendationsProvider.notifier).getTodayRecommendation();
+    final todayRecommendation = ref
+        .watch(recommendationsProvider.notifier)
+        .getTodayRecommendation();
 
     return RefreshIndicator(
       onRefresh: () async {
         ref.invalidate(weatherProvider);
         // При обновлении генерируем новую рекомендацию
-        await ref.read(recommendationsProvider.notifier).refreshWithNew();
+        await _refreshOutfit(ref);
       },
       child: SafeArea(
         top: false,
@@ -150,7 +163,8 @@ class _OutfitOfDaySection extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isLoading = recommendationsState.isGenerating;
-    final hasAnyRecommendations = recommendationsState.recommendations.isNotEmpty;
+    final hasAnyRecommendations =
+        recommendationsState.recommendations.isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -179,6 +193,8 @@ class _OutfitOfDaySection extends ConsumerWidget {
           _buildOutfitCard(context, ref, todayRecommendation!)
         else
           _buildEmptyCard(context),
+        if (!isLoading && recommendationsState.error != null)
+          Text(recommendationsState.error!),
       ],
     );
   }
@@ -195,7 +211,11 @@ class _OutfitOfDaySection extends ConsumerWidget {
     );
   }
 
-  Widget _buildOutfitCard(BuildContext context, WidgetRef ref, OutfitRecommendation rec) {
+  Widget _buildOutfitCard(
+    BuildContext context,
+    WidgetRef ref,
+    OutfitRecommendation rec,
+  ) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final itemCount = rec.recommendedItems?.length ?? 0;
@@ -312,9 +332,7 @@ class _OutfitOfDaySection extends ConsumerWidget {
 
           // Кнопка обновить
           InkWell(
-            onTap: () {
-              ref.read(recommendationsProvider.notifier).refresh();
-            },
+            onTap: () => _refreshOutfit(ref),
             borderRadius: AppRadius.radiusPill,
             child: Container(
               padding: const EdgeInsets.symmetric(
@@ -375,7 +393,12 @@ class _OutfitOfDaySection extends ConsumerWidget {
 
   String _formatDate(DateTime date) {
     final now = DateTime.now();
-    final diff = now.difference(date);
+    date = date.toLocal();
+    final diff = DateTime.utc(
+      now.year,
+      now.month,
+      now.day,
+    ).difference(DateTime.utc(date.year, date.month, date.day));
     if (diff.inDays == 0) return 'Сегодня';
     if (diff.inDays == 1) return 'Вчера';
     if (diff.inDays < 7) return '${diff.inDays} дн. назад';

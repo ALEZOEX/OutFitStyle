@@ -206,22 +206,22 @@ func TestFallbackRecommendationService_RankColdWeather(t *testing.T) {
 
 	candidates := []domain.CandidateLite{
 		{
-			ID:        domain.NewID(),
-			Category:  "outerwear",
-			MinTemp:   ptrInt(-10),
-			MaxTemp:   ptrInt(5),
-			SnowOK:    true,
+			ID:          domain.NewID(),
+			Category:    "outerwear",
+			MinTemp:     ptrInt(-10),
+			MaxTemp:     ptrInt(5),
+			SnowOK:      true,
 			WarmthLevel: ptrInt(9),
-			Source:    "user",
+			Source:      "user",
 		},
 		{
-			ID:        domain.NewID(),
-			Category:  "outerwear",
-			MinTemp:   ptrInt(10),
-			MaxTemp:   ptrInt(20),
-			SnowOK:    false,
+			ID:          domain.NewID(),
+			Category:    "outerwear",
+			MinTemp:     ptrInt(10),
+			MaxTemp:     ptrInt(20),
+			SnowOK:      false,
 			WarmthLevel: ptrInt(3),
-			Source:    "user",
+			Source:      "user",
 		},
 	}
 
@@ -336,37 +336,27 @@ func TestCalculateScore(t *testing.T) {
 	assert.LessOrEqual(t, score, 1.0)
 }
 
-// TestTemperatureMatchScore пропущен - требует доработки логики
-// func TestTemperatureMatchScore(t *testing.T) {
-// 	t.Skip("Тест требует доработки логики temperatureMatchScore")
-// 	logger := zap.NewNop()
-// 	svc := NewFallbackRecommendationService(logger)
-//
-// 	tests := []struct {
-// 		name      string
-// 		temp      float64
-// 		minTemp   int
-// 		maxTemp   int
-// 		wantScore float64
-// 	}{
-// 		{"Идеальное попадание", 15.0, 10, 20, 1.0},
-// 		{"Ниже диапазона", 5.0, 10, 20, 0.0},
-// 		{"Выше диапазона", 25.0, 10, 20, 0.0},
-// 		{"Чуть ниже", 8.0, 10, 20, 0.0},
-// 	}
-//
-// 	for _, tt := range tests {
-// 		t.Run(tt.name, func(t *testing.T) {
-// 			candidate := domain.CandidateLite{
-// 				MinTemp: ptrInt(tt.minTemp),
-// 				MaxTemp: ptrInt(tt.maxTemp),
-// 			}
-// 			score := svc.temperatureMatchScore(tt.temp, candidate)
-//
-// 			assert.InDelta(t, tt.wantScore, score, 0.85)
-// 		})
-// 	}
-// }
+func TestTemperatureMatchScore(t *testing.T) {
+	svc := NewFallbackRecommendationService(zap.NewNop())
+	for _, tt := range []struct {
+		min, max   int
+		temp, want float64
+	}{
+		{10, 20, -20, 0},
+		{10, 20, 9, 0.85 * 29 / 30},
+		{10, 20, 10, 0.85},
+		{10, 20, 15, 1},
+		{10, 20, 20, 0.85},
+		{10, 20, 21, 0.85 * 29 / 30},
+		{10, 20, 50, 0},
+		{10, 10, 10, 1},
+		{10, 10, 11, 29.0 / 30},
+	} {
+		c := domain.CandidateLite{MinTemp: ptrInt(tt.min), MaxTemp: ptrInt(tt.max)}
+		assert.InDelta(t, tt.want, svc.temperatureMatchScore(tt.temp, c), 1e-9,
+			"range [%d, %d], temperature %g", tt.min, tt.max, tt.temp)
+	}
+}
 
 // TestWeatherConditionScore пропущен - требует доработки логики
 // func TestWeatherConditionScore(t *testing.T) {
@@ -417,10 +407,10 @@ func TestStyleMatchScore(t *testing.T) {
 	svc := NewFallbackRecommendationService(logger)
 
 	tests := []struct {
-		name          string
-		itemStyle     string
+		name           string
+		itemStyle      string
 		requestedStyle string
-		wantHigh      bool
+		wantHigh       bool
 	}{
 		{"Полное совпадение", "casual", "casual", true},
 		{"Разные стили", "business", "sport", false},
@@ -481,7 +471,7 @@ func TestDesiredWarmth(t *testing.T) {
 	svc := NewFallbackRecommendationService(logger)
 
 	tests := []struct {
-		temp   float64
+		temp    float64
 		wantMin float64
 		wantMax float64
 	}{
@@ -517,7 +507,7 @@ func TestShuffleTop3(t *testing.T) {
 
 	// Проверяем, что элементы те же (могут быть переставлены)
 	assert.Equal(t, 5, len(items))
-	
+
 	// Проверяем, что originalFirst все еще в первых 3 позициях (рандомизация)
 	found := false
 	for i := 0; i < 3; i++ {

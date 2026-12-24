@@ -591,7 +591,7 @@ func (r *ClothingRepository) GetByIDs(ctx context.Context, ids []domain.ID) ([]d
 		SELECT
 			id, name, description, category, subcategory, min_temp, max_temp, warmth_level,
 			rain_ok, snow_ok, wind_ok, style, formality_level, base_colour, pattern,
-			usage, materials, fit, icon_emoji, source, owner_id, is_owned, is_active,
+			usage, materials, COALESCE(fit, ''), icon_emoji, source, owner_id, is_owned, is_active,
 			created_at, updated_at
 		FROM clothing_items
 		WHERE id = ANY($1) AND is_active = true
@@ -684,7 +684,7 @@ func (r *ClothingRepository) GetByIDs(ctx context.Context, ids []domain.ID) ([]d
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, rows.Err()
 }
 
 func (r *ClothingRepository) ListWardrobeCandidates(ctx context.Context, userID domain.ID, limit int) ([]domain.ClothingItem, error) {
@@ -913,12 +913,14 @@ func (r *ClothingRepository) ListCatalogCandidates(ctx context.Context, includeP
 func (r *ClothingRepository) ListWardrobeCandidatesLite(ctx context.Context, userID domain.ID, limit int) ([]domain.CandidateLite, error) {
 	query := `
 		SELECT
-			id, category, subcategory, source, gender, min_temp, max_temp, warmth_level,
-			rain_ok, snow_ok, wind_ok, style, formality_level, base_colour, pattern,
-			wear_count, is_owned
-		FROM clothing_items
-		WHERE owner_id = $1 AND is_active = true
-		ORDER BY created_at DESC
+			ci.id, ci.category, ci.subcategory, ci.source, ci.gender, ci.min_temp, ci.max_temp, ci.warmth_level,
+			ci.rain_ok, ci.snow_ok, ci.wind_ok, ci.style, ci.formality_level, ci.base_colour, ci.pattern,
+			wi.wear_count, true
+		FROM clothing_items ci
+		LEFT JOIN wardrobe_items wi ON wi.clothing_item_id = ci.id AND wi.user_id = $1
+		WHERE ci.is_active AND (ci.owner_id = $1 OR (ci.owner_id IS NULL AND wi.id IS NOT NULL))
+			AND NOT COALESCE(wi.is_archived, false)
+		ORDER BY ci.created_at DESC, ci.id
 		LIMIT $2
 	`
 
@@ -984,7 +986,7 @@ func (r *ClothingRepository) ListWardrobeCandidatesLite(ctx context.Context, use
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, rows.Err()
 }
 
 func (r *ClothingRepository) ListCatalogCandidatesLite(ctx context.Context, includePartners bool, limit int) ([]domain.CandidateLite, error) {
@@ -992,9 +994,9 @@ func (r *ClothingRepository) ListCatalogCandidatesLite(ctx context.Context, incl
 		SELECT
 			id, category, subcategory, source, gender, min_temp, max_temp, warmth_level,
 			rain_ok, snow_ok, wind_ok, style, formality_level, base_colour, pattern,
-			wear_count, is_owned
+			NULL::integer, false
 		FROM clothing_items
-		WHERE is_active = true
+		WHERE is_active AND owner_id IS NULL AND NOT is_owned AND source <> 'user'
 	`
 	args := []interface{}{}
 	argIndex := 1
@@ -1003,7 +1005,7 @@ func (r *ClothingRepository) ListCatalogCandidatesLite(ctx context.Context, incl
 		query += " AND source != 'partner'"
 	}
 
-	query += " ORDER BY created_at DESC LIMIT $" + fmt.Sprintf("%d", argIndex)
+	query += " ORDER BY created_at DESC, id LIMIT $" + fmt.Sprintf("%d", argIndex)
 	args = append(args, limit)
 
 	rows, err := r.db.Query(ctx, query, args...)
@@ -1068,7 +1070,7 @@ func (r *ClothingRepository) ListCatalogCandidatesLite(ctx context.Context, incl
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, rows.Err()
 }
 
 // GetItemsByCategory возвращает предметы одежды пользователя, сгруппированные по категориям

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pkg/errors"
 	"github.com/redis/go-redis/v9"
@@ -56,11 +57,7 @@ func (r *RecommendationRepository) createWithSessionInternal(ctx context.Context
 		return domain.NilID, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback(ctx)
-		}
-	}()
+	defer tx.Rollback(ctx)
 
 	// Создаем сессию, если она передана
 	var sessionID *uuid.UUID
@@ -78,10 +75,6 @@ func (r *RecommendationRepository) createWithSessionInternal(ctx context.Context
 			userPrefs = []byte("{}")
 		}
 
-		// DEBUG: Логирование weatherData перед вставкой
-		fmt.Printf("[DEBUG] weatherData: %s\n", string(weatherData))
-		fmt.Printf("[DEBUG] userPrefs: %s\n", string(userPrefs))
-
 		_, err = tx.Exec(ctx, `
 			INSERT INTO recommendation_sessions (
 				id, user_id, context_hash, model_version, weather_data, user_preferences
@@ -92,33 +85,47 @@ func (r *RecommendationRepository) createWithSessionInternal(ctx context.Context
 		}
 	}
 
-	// Insert recommendation
 	recID := domain.NewID()
-	outfitScore := 0.0
-	if rec.TotalScore != nil {
-		outfitScore = *rec.TotalScore
+	weatherJSON := rec.WeatherData
+	if len(weatherJSON) == 0 && rec.Weather != nil {
+		weatherJSON, err = json.Marshal(rec.Weather)
+		if err != nil {
+			return domain.NilID, errors.Wrap(err, "encode recommendation weather")
+		}
 	}
-
+	var weather struct {
+		Location    string   `json:"location"`
+		Temperature *float64 `json:"temperature"`
+	}
+	if len(weatherJSON) > 0 {
+		if err := json.Unmarshal(weatherJSON, &weather); err != nil {
+			return domain.NilID, errors.Wrap(err, "decode recommendation weather")
+		}
+	}
+	city := weather.Location
+	if rec.City != nil {
+		city = *rec.City
+	}
+	if rec.Temperature != nil {
+		weather.Temperature = rec.Temperature
+	}
 	algorithm := "default"
 	if rec.ModelVersion != nil {
 		algorithm = *rec.ModelVersion
 	}
-
-	location := ""
-	if rec.Location != nil {
-		location = *rec.Location
-	}
-
-	city := ""
-	if rec.City != nil {
-		city = *rec.City
+	mlPowered := algorithm != "default" && algorithm != "regen-quick" && !strings.HasPrefix(algorithm, "fallback")
+	if rec.MLPowered != nil {
+		mlPowered = *rec.MLPowered
 	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO recommendations (
-			id, user_id, city, temperature, weather, outfit_score, ml_powered, algorithm, location
-		) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9)
-	`, recID, rec.UserID, city, 0.0, "{}", outfitScore, true, algorithm, location)
+			id, user_id, city, temperature, weather, outfit_score, ml_powered, algorithm,
+			location, latitude, longitude, occasion, requested_style, requested_formality
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+	`, recID, rec.UserID, city, weather.Temperature, weatherJSON, rec.TotalScore,
+		mlPowered, algorithm, rec.Location, rec.Latitude, rec.Longitude,
+		rec.Occasion, rec.RequestedStyle, rec.RequestedFormality)
 	if err != nil {
 		return domain.NilID, fmt.Errorf("failed to insert recommendation: %w", err)
 	}
@@ -324,108 +331,60 @@ func (r *RecommendationRepository) GetByID(ctx context.Context, id domain.ID) (*
 	return &rec, nil
 }
 
-// GetByUserAndID gets a recommendation by its ID and verifies it belongs to the user
-func (r *RecommendationRepository) GetByUserAndID(ctx context.Context, userID, id domain.ID) (*domain.RecommendationRecord, error) {
-	query := `
-		SELECT
-			id, user_id, city, weather, outfit, created_at, source, score, outfit_score, algorithm, items, location, temperature, feels_like, wind_speed, min_temp, max_temp, will_rain, will_snow, humidity, timestamp, ml_powered
-		FROM recommendations
-		WHERE user_id = $1 AND id = $2
-	`
+// Read normalized items in rank order, retaining the JSON fallback for older records.
+const recommendationSelect = `
+	SELECT r.id, r.user_id, r.created_at, r.city, r.location, r.latitude, r.longitude,
+		r.occasion, r.requested_style, r.requested_formality, r.weather, r.temperature,
+		r.source, r.score, r.outfit_score, COALESCE(r.algorithm, r.algorithm_used), r.ml_powered,
+		r.feels_like, r.wind_speed, r.min_temp, r.max_temp, r.will_rain, r.will_snow,
+		r.humidity, r.timestamp, r.outfit, f.id IS NOT NULL, ur.rating,
+		COALESCE((
+			SELECT jsonb_agg(jsonb_build_object(
+				'id', ri.id, 'clothing_item_id', ri.clothing_item_id,
+				'name', COALESCE(ci.name, ri.name), 'category', ri.category, 'score', ri.score
+			) ORDER BY ri.rank, ri.position, ri.id)
+			FROM recommendation_items ri
+			LEFT JOIN clothing_items ci ON ci.id = ri.clothing_item_id
+			WHERE ri.recommendation_id = r.id
+		), r.items)
+`
 
+const recommendationFrom = `
+	FROM recommendations r
+	LEFT JOIN user_favorites f ON f.recommendation_id = r.id AND f.user_id = r.user_id
+	LEFT JOIN user_ratings ur ON ur.recommendation_id = r.id AND ur.user_id = r.user_id
+	WHERE r.user_id = $1`
+
+func scanRecommendation(row pgx.Row) (*domain.RecommendationRecord, error) {
 	var rec domain.RecommendationRecord
-	var weatherJSON []byte
-	var outfitJSON []byte
-	var itemsJSON []byte
-	var createdAt time.Time
-	var timestamp *time.Time
-
-	err := r.db.QueryRow(ctx, query, userID, id).Scan(
-		&rec.ID,
-		&rec.UserID,
-		&rec.City,
-		&weatherJSON,
-		&outfitJSON,
-		&createdAt,
-		&rec.Source,
-		&rec.Score,
-		&rec.OutfitScore,
-		&rec.Algorithm,
-		&itemsJSON,
-		&rec.Location,
-		&rec.Temperature,
-		&rec.FeelsLike,
-		&rec.WindSpeed,
-		&rec.MinTemp,
-		&rec.MaxTemp,
-		&rec.WillRain,
-		&rec.WillSnow,
-		&rec.Humidity,
-		&timestamp,
-		&rec.MLPowered,
+	err := row.Scan(
+		&rec.ID, &rec.UserID, &rec.CreatedAt, &rec.City, &rec.Location, &rec.Latitude, &rec.Longitude,
+		&rec.Occasion, &rec.RequestedStyle, &rec.RequestedFormality, &rec.WeatherData, &rec.Temperature,
+		&rec.Source, &rec.Score, &rec.OutfitScore, &rec.Algorithm, &rec.MLPowered,
+		&rec.FeelsLike, &rec.WindSpeed, &rec.MinTemp, &rec.MaxTemp, &rec.WillRain, &rec.WillSnow,
+		&rec.Humidity, &rec.Timestamp, &rec.Outfit, &rec.IsFavorite, &rec.UserRating, &rec.Items,
 	)
 	if err != nil {
-		if err.Error() == "no rows in result set" {
-			return nil, nil
-		}
-		return nil, errors.Wrap(err, "failed to get recommendation by user and ID")
+		return nil, err
 	}
-
-	// Handle nullable timestamp
-	rec.Timestamp = timestamp
-
-	// Parse JSON fields
-	if len(weatherJSON) > 0 {
-		err = json.Unmarshal(weatherJSON, &rec.Weather)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to unmarshal weather data")
+	if len(rec.WeatherData) > 0 {
+		if err := json.Unmarshal(rec.WeatherData, &rec.Weather); err != nil {
+			return nil, errors.Wrap(err, "decode recommendation weather")
 		}
 	}
-
-	if len(outfitJSON) > 0 {
-		err = json.Unmarshal(outfitJSON, &rec.Outfit)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to unmarshal outfit data")
-		}
+	if len(rec.Items) == 0 {
+		rec.Items = rec.Outfit
 	}
-
-	// Всегда загружаем предметы из recommendation_items (itemsJSON в recommendations пуст)
-	rows, qErr := r.db.Query(ctx, `
-		SELECT ri.id, ri.clothing_item_id, ci.name, ri.category, ri.is_from_wardrobe, ri.score, ri.rank
-		FROM recommendation_items ri
-		LEFT JOIN clothing_items ci ON ri.clothing_item_id = ci.id
-		WHERE ri.recommendation_id = $1
-		ORDER BY ri.rank
-	`, id)
-	if qErr != nil {
-		return nil, errors.Wrap(qErr, "failed to query recommendation items")
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var item domain.RecommendationItem
-		var name *string
-		var isFromWardrobe bool
-		var score *float64
-		var rank *int
-		if err := rows.Scan(&item.ID, &item.ClothingItemID, &name, &item.Category, &isFromWardrobe, &score, &rank); err != nil {
-			return nil, errors.Wrap(err, "failed to scan recommendation item")
-		}
-		if name != nil {
-			item.Name = *name
-		}
-		if score != nil {
-			item.Score = *score
-		}
-		rec.Items = append(rec.Items, item)
-	}
-
-	rec.CreatedAt = createdAt
-	if timestamp != nil {
-		rec.Timestamp = timestamp
-	}
-
 	return &rec, nil
+}
+
+func (r *RecommendationRepository) GetByUserAndID(ctx context.Context, userID, id domain.ID) (*domain.RecommendationRecord, error) {
+	query := recommendationSelect + recommendationFrom + " AND r.id = $2"
+	rec, err := scanRecommendation(r.db.QueryRow(ctx, query, userID, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return rec, errors.Wrap(err, "get recommendation by user and ID")
 }
 
 func (r *RecommendationRepository) GetByUser(ctx context.Context, userID domain.ID, limit, offset int) ([]domain.Recommendation, error) {
@@ -695,7 +654,8 @@ func (r *RecommendationRepository) DeleteByUserAndID(ctx context.Context, userID
 func (r *RecommendationRepository) GetItemRows(ctx context.Context, recommendationID domain.ID) ([]repositories.RecommendationItemRow, error) {
 	query := `
 		SELECT
-			id, recommendation_id, clothing_item_id, score, category, created_at
+			id, recommendation_id, clothing_item_id, COALESCE(score, 0), COALESCE(category, ''), created_at,
+			COALESCE(source, ''), COALESCE(is_from_wardrobe, false), alternatives_json
 		FROM recommendation_items
 		WHERE recommendation_id = $1
 		ORDER BY created_at DESC
@@ -719,6 +679,7 @@ func (r *RecommendationRepository) GetItemRows(ctx context.Context, recommendati
 			&item.Score,
 			&item.Category,
 			&createdAt,
+			&item.Source, &item.IsFromWardrobe, &item.AlternativesJSON,
 		)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to scan recommendation item row")
@@ -728,369 +689,99 @@ func (r *RecommendationRepository) GetItemRows(ctx context.Context, recommendati
 		items = append(items, item)
 	}
 
-	return items, nil
+	return items, rows.Err()
 }
 
 func (r *RecommendationRepository) SetRating(ctx context.Context, userID, recommendationID domain.ID, rating int, thermalFeedback *string, feedback *string) (bool, error) {
-	query := `
-		INSERT INTO recommendation_ratings (
-			id, user_id, recommendation_id, rating, thermal_feedback, feedback, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (user_id, recommendation_id)
-		DO UPDATE SET
-			rating = $4, thermal_feedback = $5, feedback = $6, updated_at = $8
-	`
-
-	id := domain.NewID()
-	now := time.Now()
-
-	_, err := r.db.Exec(ctx, query,
-		id,
-		userID,
-		recommendationID,
-		rating,
-		thermalFeedback,
-		feedback,
-		now,
-		now,
-	)
+	tag, err := r.db.Exec(ctx, `
+		INSERT INTO user_ratings (user_id, recommendation_id, rating, thermal_feedback, feedback, updated_at)
+		SELECT user_id, id, $3, $4, $5, now() FROM recommendations WHERE user_id = $1 AND id = $2
+		ON CONFLICT (user_id, recommendation_id) DO UPDATE SET
+			rating = EXCLUDED.rating, thermal_feedback = EXCLUDED.thermal_feedback,
+			feedback = EXCLUDED.feedback, updated_at = now()
+	`, userID, recommendationID, rating, thermalFeedback, feedback)
 	if err != nil {
-		return false, errors.Wrap(err, "failed to set recommendation rating")
+		return false, errors.Wrap(err, "rate recommendation")
 	}
-
+	if tag.RowsAffected() == 0 {
+		return false, repositories.ErrNotFound
+	}
 	return true, nil
 }
 
 func (r *RecommendationRepository) SetFavorite(ctx context.Context, userID, recommendationID domain.ID, isFavorite bool) error {
-	query := `
-		INSERT INTO recommendation_favorites (
-			id, user_id, recommendation_id, is_favorite, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (user_id, recommendation_id)
-		DO UPDATE SET
-			is_favorite = $4, updated_at = $6
-	`
-
-	id := domain.NewID()
-	now := time.Now()
-
-	_, err := r.db.Exec(ctx, query,
-		id,
-		userID,
-		recommendationID,
-		isFavorite,
-		now,
-		now,
-	)
-	if err != nil {
-		return errors.Wrap(err, "failed to set recommendation favorite status")
+	if !isFavorite {
+		_, err := r.db.Exec(ctx, `DELETE FROM user_favorites WHERE user_id = $1 AND recommendation_id = $2`, userID, recommendationID)
+		return errors.Wrap(err, "remove favorite recommendation")
 	}
-
-	return nil
+	_, err := r.db.Exec(ctx, `
+		INSERT INTO user_favorites (user_id, recommendation_id)
+		SELECT user_id, id FROM recommendations WHERE user_id = $1 AND id = $2
+		ON CONFLICT (user_id, recommendation_id) DO NOTHING
+	`, userID, recommendationID)
+	return errors.Wrap(err, "add favorite recommendation")
 }
 
 func (r *RecommendationRepository) ListFavorites(ctx context.Context, userID domain.ID, limit int) ([]domain.RecommendationRecord, error) {
-	query := `
-		SELECT
-			r.id, r.user_id, r.city, r.weather, r.outfit, r.created_at, r.source, r.score, r.outfit_score, r.algorithm, r.items, r.location, r.temperature, r.feels_like, r.wind_speed, r.min_temp, r.max_temp, r.will_rain, r.will_snow, r.humidity, r.timestamp, r.ml_powered
-		FROM recommendations r
-		JOIN recommendation_favorites rf ON r.id = rf.recommendation_id
-		WHERE rf.user_id = $1 AND rf.is_favorite = true
-		ORDER BY r.created_at DESC
-		LIMIT $2
-	`
-
-	rows, err := r.db.Query(ctx, query, userID, limit)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to query favorite recommendations")
-	}
-	defer rows.Close()
-
-	var recommendations []domain.RecommendationRecord
-	for rows.Next() {
-		var rec domain.RecommendationRecord
-		var weatherJSON []byte
-		var outfitJSON []byte
-		var itemsJSON []byte
-		var createdAt time.Time
-		var timestamp *time.Time
-
-		err := rows.Scan(
-			&rec.ID,
-			&rec.UserID,
-			&rec.City,
-			&weatherJSON,
-			&outfitJSON,
-			&createdAt,
-			&rec.Source,
-			&rec.Score,
-			&rec.OutfitScore,
-			&rec.Algorithm,
-			&itemsJSON,
-			&rec.Location,
-			&rec.Temperature,
-			&rec.FeelsLike,
-			&rec.WindSpeed,
-			&rec.MinTemp,
-			&rec.MaxTemp,
-			&rec.WillRain,
-			&rec.WillSnow,
-			&rec.Humidity,
-			&timestamp,
-			&rec.MLPowered,
-		)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to scan favorite recommendation")
-		}
-
-		// Parse JSON fields
-		if len(weatherJSON) > 0 {
-			err = json.Unmarshal(weatherJSON, &rec.Weather)
-			if err != nil {
-				return nil, errors.Wrap(err, "failed to unmarshal weather data")
-			}
-		}
-
-		if len(outfitJSON) > 0 {
-			err = json.Unmarshal(outfitJSON, &rec.Outfit)
-			if err != nil {
-				return nil, errors.Wrap(err, "failed to unmarshal outfit data")
-			}
-		}
-
-		if len(itemsJSON) > 0 {
-			err = json.Unmarshal(itemsJSON, &rec.Items)
-			if err != nil {
-				return nil, errors.Wrap(err, "failed to unmarshal items data")
-			}
-		}
-
-		rec.CreatedAt = createdAt
-		if timestamp != nil {
-			rec.Timestamp = timestamp
-		}
-
-		recommendations = append(recommendations, rec)
-	}
-
-	return recommendations, nil
+	favorite := true
+	recs, _, err := r.ListByUser(ctx, userID, domain.RecommendationListQuery{Page: 1, Limit: limit, IsFavorite: &favorite})
+	return recs, err
 }
 
 func (r *RecommendationRepository) ListByUser(ctx context.Context, userID domain.ID, q domain.RecommendationListQuery) ([]domain.RecommendationRecord, int, error) {
-	// Calculate offset
-	offset := (q.Page - 1) * q.Limit
-
-	// Base query
-	query := `
-		SELECT
-			id, user_id, city, weather, outfit, created_at, source, score, outfit_score, algorithm, items, location, temperature, feels_like, wind_speed, min_temp, max_temp, will_rain, will_snow, humidity, timestamp, ml_powered
-		FROM recommendations
-		WHERE user_id = $1
-	`
-	args := []interface{}{userID}
-	argIndex := 2
-
-	// Apply filters
+	if q.Page < 1 {
+		q.Page = 1
+	}
+	if q.Limit < 1 {
+		q.Limit = 20
+	}
+	filter := recommendationFrom
+	args := []any{userID}
+	add := func(condition string, value any) {
+		args = append(args, value)
+		filter += fmt.Sprintf(" AND "+condition, len(args))
+	}
 	if q.FromDate != nil {
-		query += fmt.Sprintf(" AND created_at >= $%d", argIndex)
-		args = append(args, *q.FromDate)
-		argIndex++
+		add("r.created_at >= $%d", *q.FromDate)
 	}
-
 	if q.ToDate != nil {
-		query += fmt.Sprintf(" AND created_at <= $%d", argIndex)
-		args = append(args, *q.ToDate)
-		argIndex++
+		add("r.created_at <= $%d", *q.ToDate)
 	}
-
-	if q.MinRating != nil {
-		query += fmt.Sprintf(" AND score >= $%d", argIndex)
-		args = append(args, *q.MinRating)
-		argIndex++
-	}
-
-	var limitOffsetIndex int
-	if q.IsFavorite != nil {
-		query += fmt.Sprintf(` AND id IN (
-			SELECT recommendation_id FROM recommendation_favorites
-			WHERE user_id = $1 AND is_favorite = $%d
-		)`, argIndex)
-		args = append(args, *q.IsFavorite)
-		limitOffsetIndex = argIndex + 1
-	} else {
-		limitOffsetIndex = argIndex
-	}
-
-	query += " ORDER BY created_at DESC LIMIT $" + fmt.Sprintf("%d", limitOffsetIndex) + " OFFSET $" + fmt.Sprintf("%d", limitOffsetIndex+1)
-	args = append(args, q.Limit, offset)
-
-	rows, err := r.db.Query(ctx, query, args...)
-	if err != nil {
-		return nil, 0, errors.Wrap(err, "failed to query recommendations by user with filters")
-	}
-	defer rows.Close()
-
-	var recommendations []domain.RecommendationRecord
-	for rows.Next() {
-		var rec domain.RecommendationRecord
-		var weatherJSON []byte
-		var outfitJSON []byte
-		var itemsJSON []byte
-		var createdAt time.Time
-		var timestamp *time.Time
-
-		err := rows.Scan(
-			&rec.ID,
-			&rec.UserID,
-			&rec.City,
-			&weatherJSON,
-			&outfitJSON,
-			&createdAt,
-			&rec.Source,
-			&rec.Score,
-			&rec.OutfitScore,
-			&rec.Algorithm,
-			&itemsJSON,
-			&rec.Location,
-			&rec.Temperature,
-			&rec.FeelsLike,
-			&rec.WindSpeed,
-			&rec.MinTemp,
-			&rec.MaxTemp,
-			&rec.WillRain,
-			&rec.WillSnow,
-			&rec.Humidity,
-			&timestamp,
-			&rec.MLPowered,
-		)
-		if err != nil {
-			return nil, 0, errors.Wrap(err, "failed to scan recommendation")
-		}
-
-		// Parse JSON fields
-		if len(weatherJSON) > 0 {
-			err = json.Unmarshal(weatherJSON, &rec.Weather)
-			if err != nil {
-				return nil, 0, errors.Wrap(err, "failed to unmarshal weather data")
-			}
-		}
-
-		if len(outfitJSON) > 0 {
-			err = json.Unmarshal(outfitJSON, &rec.Outfit)
-			if err != nil {
-				return nil, 0, errors.Wrap(err, "failed to unmarshal outfit data")
-			}
-		}
-
-		if len(itemsJSON) > 0 {
-			err = json.Unmarshal(itemsJSON, &rec.Items)
-			if err != nil {
-				return nil, 0, errors.Wrap(err, "failed to unmarshal items data")
-			}
-		}
-
-		rec.CreatedAt = createdAt
-		if timestamp != nil {
-			rec.Timestamp = timestamp
-		}
-
-		recommendations = append(recommendations, rec)
-	}
-
-	// Загружаем ВСЕ items одним запросом (оптимизация N+1)
-	if len(recommendations) > 0 {
-		// Строим запрос с UNNEST для pgx
-		placeholders := make([]string, len(recommendations))
-		args := make([]interface{}, len(recommendations))
-		for i, rec := range recommendations {
-			placeholders[i] = fmt.Sprintf("$%d", i+1)
-			args[i] = rec.ID.String()
-		}
-
-		query := fmt.Sprintf(`
-			SELECT ri.recommendation_id, ri.id, ri.clothing_item_id, ci.name, ri.category, ri.is_from_wardrobe, ri.score, ri.rank
-			FROM recommendation_items ri
-			LEFT JOIN clothing_items ci ON ri.clothing_item_id = ci.id
-			WHERE ri.recommendation_id IN (%s)
-			ORDER BY ri.recommendation_id, ri.rank
-		`, strings.Join(placeholders, ","))
-
-		itemRows, qErr := r.db.Query(ctx, query, args...)
-		if qErr == nil {
-			defer itemRows.Close()
-			itemsByRec := map[domain.ID][]domain.RecommendationItem{}
-			for itemRows.Next() {
-				var recID domain.ID
-				var item domain.RecommendationItem
-				var name *string
-				var isFromWardrobe bool
-				var score *float64
-				var rank *int
-				if err := itemRows.Scan(&recID, &item.ID, &item.ClothingItemID, &name, &item.Category, &isFromWardrobe, &score, &rank); err == nil {
-					if name != nil {
-						item.Name = *name
-					}
-					if score != nil {
-						item.Score = *score
-					}
-					itemsByRec[recID] = append(itemsByRec[recID], item)
-				}
-			}
-			// Присваиваем items каждой рекомендации
-			for i, rec := range recommendations {
-				recommendations[i].Items = itemsByRec[rec.ID]
-			}
-		}
-	}
-
-	// Get total count
-	countQuery := `
-		SELECT COUNT(*)
-		FROM recommendations r
-		WHERE user_id = $1
-	`
-	countArgs := []interface{}{userID}
-	countArgIndex := 2
-
-	if q.FromDate != nil {
-		countQuery += fmt.Sprintf(" AND created_at >= $%d", countArgIndex)
-		countArgs = append(countArgs, *q.FromDate)
-		countArgIndex++
-	}
-
-	if q.ToDate != nil {
-		countQuery += fmt.Sprintf(" AND created_at <= $%d", countArgIndex)
-		countArgs = append(countArgs, *q.ToDate)
-		countArgIndex++
-	}
-
 	if q.Occasion != nil {
-		countQuery += fmt.Sprintf(" AND occasion = $%d", countArgIndex)
-		countArgs = append(countArgs, *q.Occasion)
-		countArgIndex++
+		add("r.occasion = $%d", *q.Occasion)
 	}
-
 	if q.MinRating != nil {
-		countQuery += fmt.Sprintf(" AND score >= $%d", countArgIndex)
-		countArgs = append(countArgs, *q.MinRating)
-		countArgIndex++
+		add("ur.rating >= $%d", *q.MinRating)
 	}
-
 	if q.IsFavorite != nil {
-		countQuery += fmt.Sprintf(` AND id IN (
-			SELECT recommendation_id FROM recommendation_favorites
-			WHERE user_id = $1 AND is_favorite = $%d
-		)`, countArgIndex)
-		countArgs = append(countArgs, *q.IsFavorite)
+		add("(f.id IS NOT NULL) = $%d", *q.IsFavorite)
 	}
 
 	var total int
-	err = r.db.QueryRow(ctx, countQuery, countArgs...).Scan(&total)
-	if err != nil {
-		return nil, 0, errors.Wrap(err, "failed to count recommendations")
+	if err := r.db.QueryRow(ctx, "SELECT COUNT(*)"+filter, args...).Scan(&total); err != nil {
+		return nil, 0, errors.Wrap(err, "count recommendations")
 	}
+	query := recommendationSelect + filter + fmt.Sprintf(
+		" ORDER BY r.created_at DESC, r.id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	args = append(args, q.Limit, (q.Page-1)*q.Limit)
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, errors.Wrap(err, "list recommendations")
+	}
+	defer rows.Close()
 
-	return recommendations, total, nil
+	recs := []domain.RecommendationRecord{}
+	for rows.Next() {
+		rec, err := scanRecommendation(rows)
+		if err != nil {
+			return nil, 0, errors.Wrap(err, "scan recommendation")
+		}
+		recs = append(recs, *rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, errors.Wrap(err, "read recommendations")
+	}
+	return recs, total, nil
 }
 
 func (r *RecommendationRepository) CreateSession(ctx context.Context, session *repositories.RecommendationSession) (domain.ID, error) {

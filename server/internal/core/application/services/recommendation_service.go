@@ -105,7 +105,6 @@ func (s *RecommendationService) Create(ctx context.Context, userID domain.ID, re
 		s.logger.Error("❌ [Create] Нет координат ни в запросе, ни в профиле")
 		return nil, errors.New("широта/долгота обязательны (установите местоположение в профиле)")
 	}
-	s.logger.Info("📍 [Create] Координаты OK", zap.Float64("lat", *lat), zap.Float64("lon", *lon))
 
 	// === ШАГ 2: Погода ===
 	s.logger.Info("🌤️ [Create] Шаг 2: Запрос погоды")
@@ -217,9 +216,6 @@ func (s *RecommendationService) Create(ctx context.Context, userID domain.ID, re
 	// === ШАГ 6: Сохранение в БД ===
 	s.logger.Info("💾 [Create] Шаг 6: Сохранение в БД")
 
-	// Генерируем ID для рекомендации
-	rec.ID = domain.NewID()
-
 	session := &repositories.RecommendationSession{
 		UserID:          userID,
 		ContextHash:     nil,
@@ -228,21 +224,31 @@ func (s *RecommendationService) Create(ctx context.Context, userID domain.ID, re
 		UserPreferences: nil,
 	}
 
-	_, err = s.recRepo.CreateWithSession(ctx, session, rec, itemsCreate)
-	if err != nil {
-		s.logger.Error("❌ [Create] Ошибка сохранения в БД", zap.Error(err))
-		return nil, errors.Wrap(err, "сохранение рекомендации с сессией")
-	}
+	return s.saveRecommendation(ctx, session, rec, itemsCreate)
+}
 
-	// Загружаем полную рекомендацию с предметами
-	fullRec, err := s.recRepo.GetByUserAndID(ctx, userID, rec.ID)
-	if err != nil {
-		s.logger.Warn("Не удалось загрузить полную рекомендацию, возвращаем базовую", zap.Error(err))
-	} else if fullRec != nil {
-		rec = fullRec
+// Для ответа нужны ID, время создания и имена вещей из сохранённой записи.
+func (s *RecommendationService) saveRecommendation(ctx context.Context, session *repositories.RecommendationSession, rec *domain.RecommendationRecord, items []repositories.RecommendationItemCreate) (*domain.RecommendationRecord, error) {
+	if len(items) == 0 {
+		return nil, errors.New("нет доступных вещей для подбора")
 	}
-
-	s.logger.Info("✅ [Create] SUCCESS", zap.String("rec_id", rec.ID.String()))
+	var savedID domain.ID
+	var err error
+	if session == nil {
+		savedID, err = s.recRepo.Create(ctx, rec, items)
+	} else {
+		savedID, err = s.recRepo.CreateWithSession(ctx, session, rec, items)
+	}
+	if err != nil {
+		return nil, errors.Wrap(err, "сохранение рекомендации")
+	}
+	rec, err = s.recRepo.GetByUserAndID(ctx, rec.UserID, savedID)
+	if err != nil {
+		return nil, errors.Wrap(err, "загрузка сохранённой рекомендации")
+	}
+	if rec == nil {
+		return nil, repositories.ErrNotFound
+	}
 	return rec, nil
 }
 
@@ -276,9 +282,9 @@ func (s *RecommendationService) Regenerate(
 			ws = w
 		}
 	}
-	weatherJSON := oldRec.WeatherData
-	if len(weatherJSON) == 0 {
-		weatherJSON, _ = json.Marshal(ws)
+	weatherJSON, err := json.Marshal(ws)
+	if err != nil {
+		return nil, errors.Wrap(err, "сохранение погоды для повторного подбора")
 	}
 
 	excluded := map[domain.ID]bool{}
@@ -512,6 +518,7 @@ func (s *RecommendationService) persistRegeneratedQuick(
 
 	rec := &domain.RecommendationRecord{
 		UserID:    userID,
+		City:      oldRec.City,
 		Location:  oldRec.Location,
 		Latitude:  oldRec.Latitude,
 		Longitude: oldRec.Longitude,
@@ -534,11 +541,7 @@ func (s *RecommendationService) persistRegeneratedQuick(
 		IsFavorite: false,
 	}
 
-	_, err = s.recRepo.Create(ctx, rec, itemCreates)
-	if err != nil {
-		return nil, err
-	}
-	return rec, nil
+	return s.saveRecommendation(ctx, nil, rec, itemCreates)
 }
 
 // persistRegenerated сохраняет регенерированную рекомендацию
@@ -660,6 +663,7 @@ func (s *RecommendationService) persistRegenerated(
 
 	rec := &domain.RecommendationRecord{
 		UserID:    userID,
+		City:      oldRec.City,
 		Location:  oldRec.Location,
 		Latitude:  oldRec.Latitude,
 		Longitude: oldRec.Longitude,
@@ -682,11 +686,7 @@ func (s *RecommendationService) persistRegenerated(
 		IsFavorite: false,
 	}
 
-	_, err = s.recRepo.Create(ctx, rec, itemCreates)
-	if err != nil {
-		return nil, err
-	}
-	return rec, nil
+	return s.saveRecommendation(ctx, nil, rec, itemCreates)
 }
 
 // buildRecommendationFromRankings: используется Create (новая рекомендация)
@@ -860,6 +860,55 @@ func regenTips(oldRec *domain.RecommendationRecord, chosenCount int) []string {
 	return tips
 }
 
+func availableRankings(raw map[string][]external.TZMLRankedItem, allowed map[domain.ID]string) map[string][]rankedLite {
+	out := make(map[string][]rankedLite)
+	for category, items := range raw {
+		for _, item := range items {
+			if current, ok := allowed[item.ID]; ok && current == category {
+				out[category] = append(out[category], rankedLite{ID: item.ID, Score: item.Score, Confidence: item.Confidence})
+			}
+		}
+	}
+	return out
+}
+
+// В /api/v1/rank помещается до 100 вещей. Берём по одной из каждой
+// категории за проход, отдавая приоритет вещам пользователя.
+func limitRankCandidates(candidates []external.TZMLCandidate) []external.TZMLCandidate {
+	const limit = 100
+	if len(candidates) <= limit {
+		return candidates
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.SourcePriority != b.SourcePriority {
+			return a.SourcePriority > b.SourcePriority
+		}
+		return a.ID.String() < b.ID.String()
+	})
+	groups := make(map[string][]external.TZMLCandidate)
+	var categories []string
+	for _, c := range candidates {
+		if len(groups[c.Category]) == 0 {
+			categories = append(categories, c.Category)
+		}
+		groups[c.Category] = append(groups[c.Category], c)
+	}
+	sort.Strings(categories)
+	out := make([]external.TZMLCandidate, 0, limit)
+	for i := 0; len(out) < limit; i++ {
+		for _, cat := range categories {
+			if i < len(groups[cat]) {
+				out = append(out, groups[cat][i])
+				if len(out) == limit {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
 // rankLiteOrFallback: поддерживает exclude map (может быть nil)
 // Также фильтрует вещи с низким рейтингом (quality_score < -5)
 // Интегрирует кэширование ML ответов и graceful degradation через fallback сервис
@@ -899,6 +948,21 @@ func (s *RecommendationService) rankLiteOrFallback(
 		)
 	}
 
+	// Кэш и резервный подбор должны учитывать тот же набор доступных вещей.
+	allowed := make(map[domain.ID]string, len(candidates))
+	eligible := make([]domain.CandidateLite, 0, len(candidates))
+	for _, c := range candidates {
+		if excluded[c.ID] || lowQualitySet[domain.IDToInt64(c.ID)] {
+			continue
+		}
+		allowed[c.ID] = c.Category
+		eligible = append(eligible, c)
+	}
+	if len(eligible) == 0 {
+		return
+	}
+	candidates = eligible
+
 	// Загружаем данные персонализации
 	prefs, _ := s.personalization.GetUserPreferences(ctx, userID)
 	recent, _ := s.personalization.GetRecentItems(ctx, userID, 50)
@@ -907,7 +971,11 @@ func (s *RecommendationService) rankLiteOrFallback(
 
 	// Получаем часовой пояс пользователя и определяем время суток
 	tz, _ := s.userRepo.GetUserTimezone(ctx, userID)
-	timeOfDay := TimeOfDayInTZ(time.Now(), tz)
+	now := time.Now().UTC()
+	if loc, err := time.LoadLocation(tz); err == nil {
+		now = now.In(loc)
+	}
+	timeOfDay := TimeOfDayInTZ(now, tz)
 
 	// Генерируем ключ кэша на основе параметров запроса
 	cacheKey := ""
@@ -931,17 +999,10 @@ func (s *RecommendationService) rankLiteOrFallback(
 			styleC = cachedResp.StyleCoherence
 			colorH = cachedResp.ColorHarmony
 
-			for cat, list := range cachedResp.Rankings {
-				out := make([]rankedLite, 0, len(list))
-				for _, it := range list {
-					if excluded != nil && excluded[it.ID] {
-						continue
-					}
-					out = append(out, rankedLite{ID: it.ID, Score: it.Score, Confidence: it.Confidence})
-				}
-				rankings[cat] = out
+			rankings = availableRankings(cachedResp.Rankings, allowed)
+			if len(rankings) > 0 {
+				return
 			}
-			return
 		}
 	}
 
@@ -959,7 +1020,7 @@ func (s *RecommendationService) rankLiteOrFallback(
 			Occasion:            occasion,
 			Formality:           formality,
 			TimeOfDay:           timeOfDay,
-			DayOfWeek:           int(time.Now().Weekday()),
+			DayOfWeek:           (int(now.Weekday()) + 6) % 7,
 		},
 		UserPreferences: external.TZMLUserPreferences{
 			PreferredStyles:        append(prefs.PreferredStyles, preferredStyleList(style)...),
@@ -986,22 +1047,6 @@ func (s *RecommendationService) rankLiteOrFallback(
 	ratingMap, _ := s.personalization.GetItemRatingsMap(ctx, userID, ids)
 
 	for _, c := range candidates {
-		// Пропускаем исключённые вещи
-		if excluded != nil && excluded[c.ID] {
-			continue
-		}
-
-		// Пропускаем вещи с низким рейтингом
-		// Конвертируем UUID в int64 для сравнения с lowQualitySet
-		itemIDInt64 := domain.IDToInt64(c.ID)
-		if lowQualitySet[itemIDInt64] {
-			s.logger.Debug("Исключена вещь с низким рейтингом",
-				zap.String("item_id", c.ID.String()),
-				zap.Int64("item_id_int64", itemIDInt64),
-			)
-			continue
-		}
-
 		warmth := valInt(c.WarmthLevel, 5)
 		minT := valInt(c.MinTemp, 0)
 		maxT := valInt(c.MaxTemp, 30)
@@ -1020,6 +1065,9 @@ func (s *RecommendationService) rankLiteOrFallback(
 			srcPriority = 0
 		}
 
+		if c.IsFromWardrobe {
+			srcPriority = 3
+		}
 		candidate := external.TZMLCandidate{
 			ID:             c.ID,
 			Category:       c.Category,
@@ -1047,6 +1095,11 @@ func (s *RecommendationService) rankLiteOrFallback(
 		}
 
 		mlReq.Candidates = append(mlReq.Candidates, candidate)
+	}
+
+	mlReq.Candidates = limitRankCandidates(mlReq.Candidates)
+	if len(mlReq.Candidates) == 0 {
+		return
 	}
 
 	// Подсчёт кандидатов по категориям после фильтрации
@@ -1086,7 +1139,12 @@ func (s *RecommendationService) rankLiteOrFallback(
 	mlReq.RequestID = sessionID.String()
 
 	start := time.Now()
-	mlResp, err := s.ml.Rank(ctx, mlReq)
+	var mlResp external.TZMLRankResponse
+	if s.ml != nil {
+		mlResp, err = s.ml.Rank(ctx, mlReq)
+	} else {
+		err = errors.New("ML клиент не настроен")
+	}
 	latency := time.Since(start).Milliseconds()
 
 	if err != nil {
@@ -1100,23 +1158,15 @@ func (s *RecommendationService) rankLiteOrFallback(
 		)
 	}
 
-	if err == nil && mlResp.Rankings != nil {
+	if err == nil {
+		rankings = availableRankings(mlResp.Rankings, allowed)
+	}
+	if len(rankings) > 0 {
 		// Успешный ответ от ML
 		modelVersion = mlResp.ModelVersion
 		processingMs = mlResp.ProcessingTimeMs
 		styleC = mlResp.StyleCoherence
 		colorH = mlResp.ColorHarmony
-
-		for cat, list := range mlResp.Rankings {
-			out := make([]rankedLite, 0, len(list))
-			for _, it := range list {
-				if excluded != nil && excluded[it.ID] {
-					continue
-				}
-				out = append(out, rankedLite{ID: it.ID, Score: it.Score, Confidence: it.Confidence})
-			}
-			rankings[cat] = out
-		}
 
 		// Подсчёт результатов ML
 		mlCatOut := map[string]int{}
@@ -1381,10 +1431,10 @@ func (s *RecommendationService) Rate(ctx context.Context, userID domain.ID, id d
 	}
 
 	// Публикуем событие обратной связи пользователя
-	err = s.eventPublisher.PublishUserFeedback(ctx, userID, id, rating, derefString(feedback, ""))
-	if err != nil {
-		s.logger.Error("Не удалось опубликовать событие обратной связи пользователя", zap.Error(err))
-		// Продолжаем выполнение, даже если не удалось опубликовать событие
+	if s.eventPublisher != nil {
+		if err := s.eventPublisher.PublishUserFeedback(ctx, userID, id, rating, derefString(feedback, "")); err != nil {
+			s.logger.Warn("Не удалось опубликовать обратную связь", zap.Error(err))
+		}
 	}
 
 	// Отправляем действие в ML сервис для обучения Ranker
@@ -1404,7 +1454,7 @@ func (s *RecommendationService) Rate(ctx context.Context, userID domain.ID, id d
 		_ = s.SendUserAction(ctx, userID, id.String(), "rate", id.String(), "recommendation", meta)
 	}()
 
-	return changed, err
+	return changed, nil
 }
 
 // SetFavorite устанавливает/снимает статус избранного для рекомендации
@@ -1419,10 +1469,10 @@ func (s *RecommendationService) SetFavorite(ctx context.Context, userID domain.I
 	if !fav {
 		rating = 1
 	}
-	err = s.eventPublisher.PublishUserFeedback(ctx, userID, id, rating, "favorite")
-	if err != nil {
-		s.logger.Error("Не удалось опубликовать событие обратной связи пользователя (избранное)", zap.Error(err))
-		// Продолжаем выполнение, даже если не удалось опубликовать событие
+	if s.eventPublisher != nil {
+		if err := s.eventPublisher.PublishUserFeedback(ctx, userID, id, rating, "favorite"); err != nil {
+			s.logger.Warn("Не удалось опубликовать обратную связь", zap.Error(err))
+		}
 	}
 
 	// Отправляем действие в ML сервис для обучения Ranker

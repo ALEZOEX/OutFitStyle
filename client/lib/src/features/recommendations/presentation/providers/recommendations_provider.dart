@@ -1,5 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import 'dart:convert';
+
 import '../../../../domain/entities/outfit_recommendation.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../presentation/providers/session_provider.dart';
@@ -77,7 +79,7 @@ class RecommendationsState {
     return RecommendationsState(
       recommendations: recommendations ?? this.recommendations,
       status: status ?? this.status,
-      error: error ?? this.error,
+      error: error ?? (status == null ? this.error : null),
       usedIds: usedIds ?? this.usedIds,
       likedIds: likedIds ?? this.likedIds,
       plannedOutfits: plannedOutfits ?? this.plannedOutfits,
@@ -128,6 +130,7 @@ final recommendationsProvider =
 
 class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
   final ApiClient _apiClient;
+  int _loadVersion = 0;
 
   RecommendationsNotifier({required ApiClient apiClient})
     : _apiClient = apiClient,
@@ -137,6 +140,8 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
 
   /// Загрузить рекомендации с API
   Future<void> loadRecommendations() async {
+    if (state.isGenerating) return;
+    final version = ++_loadVersion;
     state = state.copyWith(status: RecommendationsLoadStatus.loading);
 
     try {
@@ -146,6 +151,7 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
         params: {'limit': '5'},
       );
 
+      if (!mounted || version != _loadVersion) return;
       if (response.statusCode == 200) {
         final rawData = response.data is Map
             ? response.data as Map<String, dynamic>
@@ -173,7 +179,8 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
           error: 'Ошибка загрузки рекомендаций (${response.statusCode})',
         );
       }
-    } catch (e) {
+    } catch (_) {
+      if (!mounted || version != _loadVersion) return;
       state = state.copyWith(
         status: RecommendationsLoadStatus.error,
         error: 'Ошибка загрузки рекомендаций',
@@ -195,6 +202,7 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
     String? title,
     String? description,
   }) {
+    if (state.recommendations.isEmpty) return null;
     final recommendation = state.recommendations.firstWhere(
       (r) => r.id == recommendationId,
       orElse: () => state.recommendations.first,
@@ -236,88 +244,55 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
     required double longitude,
     String? occasion,
   }) async {
-    AppLogger.info('[RecommendationsProvider] 🔵 generateRecommendation ВЫЗВАН');
-    AppLogger.info(
-      '[RecommendationsProvider] 📍 latitude: $latitude, longitude: $longitude, occasion: $occasion',
+    if (state.isGenerating) return null;
+    // Поздний ответ на предыдущий GET не должен затереть новый образ.
+    _loadVersion++;
+    state = state.copyWith(
+      isGenerating: true,
+      status: RecommendationsLoadStatus.loading,
     );
-
-    state = state.copyWith(isGenerating: true);
-    AppLogger.info('[RecommendationsProvider] ⚙️ isGenerating=true');
-
     try {
-      final body = <String, dynamic>{
-        'latitude': latitude,
-        'longitude': longitude,
-      };
-      if (occasion != null) body['occasion'] = occasion;
-
-      AppLogger.info(
-        '[RecommendationsProvider] 📤 ОТПРАВКА POST /api/v1/recommendations',
-      );
-      AppLogger.info('[RecommendationsProvider] 📦 Body: $body');
-      
       final response = await _apiClient.post(
         '/api/v1/recommendations',
-        data: body,
+        data: {
+          'latitude': latitude,
+          'longitude': longitude,
+          if (occasion != null) 'occasion': occasion,
+        },
       );
-
-      AppLogger.info(
-        '[RecommendationsProvider] 📥 Response statusCode: ${response.statusCode}',
-      );
-      AppLogger.info(
-        '[RecommendationsProvider] 📦 Response data: ${response.data}',
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final rawData = response.data is Map
-            ? response.data as Map<String, dynamic>
-            : jsonDecode(response.data.toString()) as Map<String, dynamic>;
-
-        // Backend возвращает {"recommendation": {...}, ...} или сразу объект
-        final data = rawData.containsKey('recommendation')
-            ? rawData['recommendation'] as Map<String, dynamic>
-            : rawData;
-
-        AppLogger.info('[RecommendationsProvider] 📋 Распарсенные данные: $data');
-        final recommendation = OutfitRecommendation.fromJson(data);
-
-        AppLogger.info(
-          '[RecommendationsProvider] ✅ Рекомендация создана: ID=${recommendation.id}, title=${recommendation.title}',
-        );
-        final recommendations = [recommendation, ...state.recommendations];
+      if (!mounted) return null;
+      if (response.statusCode != 200 && response.statusCode != 201) {
         state = state.copyWith(
-          recommendations: recommendations,
-          status: RecommendationsLoadStatus.success,
           isGenerating: false,
-        );
-        AppLogger.info('[RecommendationsProvider] 🎉 Возвращаем рекомендацию клиенту');
-
-        return recommendation;
-      } else {
-        AppLogger.error(
-          '[RecommendationsProvider] ❌ Ошибка генерации: statusCode=${response.statusCode}',
-        );
-        final statusCode = response.statusCode;
-        final userMessage = _getUserMessage(statusCode);
-        AppLogger.error('[RecommendationsProvider] 💬 User message: $userMessage');
-        state = state.copyWith(
           status: RecommendationsLoadStatus.error,
-          error: userMessage,
-          isGenerating: false,
+          error: _getUserMessage(response.statusCode),
         );
         return null;
       }
-    } catch (e, stackTrace) {
-      AppLogger.error(
-        '[RecommendationsProvider] 💥 Исключение: $e',
-        e,
-        stackTrace,
+      final raw = response.data is String
+          ? jsonDecode(response.data as String)
+          : response.data;
+      final data = raw['recommendation'] ?? raw;
+      final recommendation = OutfitRecommendation.fromJson(
+        data as Map<String, dynamic>,
       );
-      final userMessage = _getExceptionMessage(e);
-      AppLogger.error('[RecommendationsProvider] 💬 User message from exception: $userMessage');
+      if (recommendation.id?.isNotEmpty != true) {
+        throw const FormatException('Missing recommendation ID');
+      }
+      state = state.copyWith(
+        recommendations: [
+          recommendation,
+          ...state.recommendations.where((r) => r.id != recommendation.id),
+        ].take(5).toList(),
+        status: RecommendationsLoadStatus.success,
+        isGenerating: false,
+      );
+      return recommendation;
+    } catch (e) {
+      if (!mounted) return null;
       state = state.copyWith(
         status: RecommendationsLoadStatus.error,
-        error: userMessage,
+        error: _getExceptionMessage(e),
         isGenerating: false,
       );
       return null;
@@ -344,7 +319,9 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
   }
 
   /// Понятное сообщение для исключений
-  String _getExceptionMessage(dynamic e) {
+  String _getExceptionMessage(Object e) {
+    if (e is UnauthorizedException) return _getUserMessage(401);
+    if (e is NetworkException) return e.message;
     final msg = e.toString().toLowerCase();
     if (msg.contains('socket') ||
         msg.contains('network') ||
@@ -368,9 +345,13 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
     // Затем отправляем DELETE на сервер
     try {
       await _apiClient.delete('/api/v1/recommendations/$id');
-      AppLogger.info('[RecommendationsProvider] 🗑️ Рекомендация удалена с сервера: $id');
+      AppLogger.info(
+        '[RecommendationsProvider] 🗑️ Рекомендация удалена с сервера: $id',
+      );
     } catch (e) {
-      AppLogger.error('[RecommendationsProvider] ⚠️ Ошибка удаления с сервера: $e');
+      AppLogger.error(
+        '[RecommendationsProvider] ⚠️ Ошибка удаления с сервера: $e',
+      );
     }
   }
 
@@ -379,76 +360,19 @@ class RecommendationsNotifier extends StateNotifier<RecommendationsState> {
     await loadRecommendations();
   }
 
-  /// Обновить с созданием новой рекомендации
-  Future<void> refreshWithNew() async {
-    state = state.copyWith(isGenerating: true);
-    
-    try {
-      // Генерируем новую рекомендацию
-      final body = <String, dynamic>{
-        'latitude': 55.7558, // Москва по умолчанию
-        'longitude': 37.6173,
-      };
-
-      final response = await _apiClient.post(
-        '/api/v1/recommendations',
-        data: body,
-      );
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final rawData = response.data is Map
-            ? response.data as Map<String, dynamic>
-            : jsonDecode(response.data.toString()) as Map<String, dynamic>;
-
-        final data = rawData.containsKey('recommendation')
-            ? rawData['recommendation'] as Map<String, dynamic>
-            : rawData;
-
-        final recommendation = OutfitRecommendation.fromJson(data);
-        
-        // Добавляем новую в начало списка
-        final recommendations = [recommendation, ...state.recommendations];
-        state = state.copyWith(
-          recommendations: recommendations,
-          status: RecommendationsLoadStatus.success,
-          isGenerating: false,
-          error: null,
-        );
-      } else {
-        state = state.copyWith(
-          isGenerating: false,
-          error: 'Ошибка генерации',
-        );
-      }
-    } catch (e) {
-      state = state.copyWith(
-        isGenerating: false,
-        error: 'Ошибка обновления',
-      );
-    }
-  }
-
-  /// Получить рекомендацию на сегодня
+  /// Получить рекомендацию на сегодня в часовом поясе устройства.
   OutfitRecommendation? getTodayRecommendation() {
     final today = DateTime.now();
-    final todayDate = DateTime(today.year, today.month, today.day);
-    
-    // Ищем рекомендацию созданную сегодня
     for (final rec in state.recommendations) {
-      if (rec.createdAt != null) {
-        final recDate = DateTime(
-          rec.createdAt!.year,
-          rec.createdAt!.month,
-          rec.createdAt!.day,
-        );
-        if (recDate == todayDate) {
-          return rec;
-        }
+      final created = rec.createdAt?.toLocal();
+      if (created != null &&
+          created.year == today.year &&
+          created.month == today.month &&
+          created.day == today.day) {
+        return rec;
       }
     }
-    
-    // Если нет сегодняшней, возвращаем первую
-    return state.recommendations.isNotEmpty ? state.recommendations.first : null;
+    return null;
   }
 
   /// Получить рекомендации по погоде

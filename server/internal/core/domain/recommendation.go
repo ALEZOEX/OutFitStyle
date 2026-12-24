@@ -49,9 +49,9 @@ type RecommendationRecord struct {
 	WillSnow    *bool                `json:"will_snow,omitempty"`    // Будет ли снег
 	Humidity    *int                 `json:"humidity,omitempty"`     // Влажность
 	Timestamp   *time.Time           `json:"timestamp,omitempty"`    // Временная метка
-	Weather     *WeatherData         `json:"weather,omitempty"`             // Данные о погоде
-	Outfit      []RecommendationItem `json:"outfit,omitempty"`              // Рекомендованный наряд
-	Items       []RecommendationItem `json:"-"`   // Элементы рекомендованного наряда (загружаются отдельно)
+	Weather     *WeatherData         `json:"weather,omitempty"`      // Данные о погоде
+	Outfit      []RecommendationItem `json:"outfit,omitempty"`       // Рекомендованный наряд
+	Items       []RecommendationItem `json:"-"`                      // Элементы рекомендованного наряда (загружаются отдельно)
 
 	MLPowered *bool `json:"ml_powered,omitempty"` // Использовалась ли машинное обучение
 
@@ -70,6 +70,13 @@ func (r RecommendationRecord) MarshalJSON() ([]byte, error) {
 			names[i] = "Предмет"
 		}
 	}
+	var condition string
+	if r.Weather != nil {
+		condition = r.Weather.WeatherMain
+		if condition == "" {
+			condition = r.Weather.Weather
+		}
+	}
 	return json.Marshal(map[string]any{
 		"id":                r.ID,
 		"user_id":           r.UserID,
@@ -79,10 +86,11 @@ func (r RecommendationRecord) MarshalJSON() ([]byte, error) {
 		"is_favorite":       r.IsFavorite,
 		"temperature":       r.Temperature,
 		"weather":           r.Weather,
+		"weather_condition": condition,
 		"ml_powered":        r.MLPowered,
 		"recommended_items": names,
 		"title":             "Образ на " + r.CreatedAt.Format("02.01"),
 		"description":       "Подобрано автоматически",
-		"confidenceScore":   0.95,
+		"confidenceScore":   r.OutfitScore,
 	})
 }

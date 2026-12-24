@@ -290,7 +290,7 @@ func (r *PersonalizationRepository) GetRecentItems(ctx context.Context, userID d
 	query := `
 		SELECT item_id
 		FROM user_item_interactions
-		WHERE user_id = $1 AND interaction_type = 'wear' OR interaction_type = 'view'
+		WHERE user_id = $1 AND interaction_type IN ('wear', 'view')
 		ORDER BY created_at DESC
 		LIMIT $2
 	`

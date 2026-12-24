@@ -4,6 +4,7 @@
 
 # Build the application
 build:
+	mkdir -p bin
 	go build -o bin/server cmd/server/main.go
 
 # Run the application

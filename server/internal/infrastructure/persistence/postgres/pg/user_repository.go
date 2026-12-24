@@ -12,6 +12,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
+	"outfitstyle/server/internal/core/application/repositories"
 	"outfitstyle/server/internal/core/domain"
 )
 
@@ -736,30 +737,18 @@ func (r *UserRepository) DeleteUser(ctx context.Context, userID domain.ID) error
 
 // RateRecommendation сохраняет оценку пользователя для рекомендации
 func (r *UserRepository) RateRecommendation(ctx context.Context, userID, recommendationID domain.ID, rating int, feedback string) error {
-	query := `
-		INSERT INTO recommendation_ratings (
-			id, user_id, recommendation_id, rating, feedback, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (user_id, recommendation_id)
-		DO UPDATE SET rating = $4, feedback = $5, updated_at = $7
-	`
-
-	id := domain.NewID()
-	now := time.Now()
-
-	_, err := r.db.Exec(ctx, query,
-		id,
-		userID,
-		recommendationID,
-		rating,
-		&feedback,
-		now,
-		now,
-	)
+	tag, err := r.db.Exec(ctx, `
+		INSERT INTO user_ratings (user_id, recommendation_id, rating, feedback, updated_at)
+		SELECT user_id, id, $3, $4, now() FROM recommendations WHERE user_id = $1 AND id = $2
+		ON CONFLICT (user_id, recommendation_id) DO UPDATE SET
+			rating = EXCLUDED.rating, feedback = EXCLUDED.feedback, updated_at = now()
+	`, userID, recommendationID, rating, feedback)
 	if err != nil {
 		return errors.Wrap(err, "failed to rate recommendation")
 	}
-
+	if tag.RowsAffected() == 0 {
+		return repositories.ErrNotFound
+	}
 	return nil
 }
 

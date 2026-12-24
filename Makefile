@@ -138,6 +138,7 @@ build: build-go build-flutter
 # Build Go backend
 build-go:
 	@echo "🔨 Building Go backend..."
+	mkdir -p server/bin
 	cd server && go build -o bin/server cmd/server/main.go
 	@echo "📄 Binary: server/bin/server"
 
