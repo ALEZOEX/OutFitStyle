@@ -7,12 +7,18 @@ on:
       - 'server/**/*.go'
       - 'server/go.mod'
       - 'server/go.sum'
+      - 'event-driven/**/*.go'
+      - 'event-driven/go.mod'
+      - 'event-driven/go.sum'
   pull_request:
     branches: [ main, develop ]
     paths:
       - 'server/**/*.go'
       - 'server/go.mod'
       - 'server/go.sum'
+      - 'event-driven/**/*.go'
+      - 'event-driven/go.mod'
+      - 'event-driven/go.sum'
 
 jobs:
 
@@ -26,9 +32,12 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.x'
+          check-latest: true
           cache: true
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            event-driven/go.sum
 
       - name: Install dependencies
         run: cd server && go mod download
@@ -37,6 +46,10 @@ jobs:
         run: |
           cd server
           go test -v -race ./internal/core/... ./internal/api/... ./internal/infrastructure/... ./internal/validation/...
+
+      - name: Test event-driven
+        working-directory: event-driven
+        run: go test -race ./...
 
   # 2. Проверка уязвимостей в Go-зависимостях
   go-vuln-check:
@@ -48,17 +61,24 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.x'
+          check-latest: true
           cache: true
-          cache-dependency-path: server/go.sum
+          cache-dependency-path: |
+            server/go.sum
+            event-driven/go.sum
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run govulncheck
         run: |
           cd server
           govulncheck ./...
+
+      - name: Check event-driven dependencies
+        working-directory: event-driven
+        run: govulncheck ./...
 
   # 3. SAST анализ с gosec (временно отключен)
   # gosec:

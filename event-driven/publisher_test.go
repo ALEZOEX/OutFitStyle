@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-const testSigningKey = "test-signing-key-12345"
+const publisherTestSigningKey = "test-signing-key-12345"
 
 func TestNewKafkaPublisher(t *testing.T) {
 	tests := []struct {
@@ -15,7 +15,7 @@ func TestNewKafkaPublisher(t *testing.T) {
 	}{
 		{
 			name:       "Valid signing key",
-			signingKey: testSigningKey,
+			signingKey: publisherTestSigningKey,
 			wantErr:    false,
 		},
 		{
@@ -43,7 +43,7 @@ func TestNewKafkaPublisher(t *testing.T) {
 }
 
 func TestComputeSignature(t *testing.T) {
-	publisher, err := NewKafkaPublisher([]string{"localhost:9092"}, "test-topic", testSigningKey)
+	publisher, err := NewKafkaPublisher([]string{"localhost:9092"}, "test-topic", publisherTestSigningKey)
 	if err != nil {
 		t.Fatalf("Failed to create publisher: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestComputeSignature(t *testing.T) {
 }
 
 func TestSignatureLength(t *testing.T) {
-	publisher, err := NewKafkaPublisher([]string{"localhost:9092"}, "test-topic", testSigningKey)
+	publisher, err := NewKafkaPublisher([]string{"localhost:9092"}, "test-topic", publisherTestSigningKey)
 	if err != nil {
 		t.Fatalf("Failed to create publisher: %v", err)
 	}
