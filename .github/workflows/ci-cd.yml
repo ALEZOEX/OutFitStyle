@@ -1,19 +1,8 @@
 name: CI/CD Pipeline
 
+# Hosting is offline. Publish images and deploy only on an explicit run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'server/**'
-      - 'ml-service/**'
-      - 'k8s/**'
-      - '.github/workflows/*.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'server/**'
-      - 'ml-service/**'
-      - 'k8s/**'
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io

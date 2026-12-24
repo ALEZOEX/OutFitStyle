@@ -1,11 +1,8 @@
 name: Frontend CI/CD
 
+# Hosting is offline. Publish images and deploy only on an explicit run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'client/**'
-      - 'k8s/frontend.yaml'
+  workflow_dispatch:
   pull_request:
     branches: [main]
     paths:
@@ -16,6 +13,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -29,6 +27,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Container Registry
+        if: github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -39,7 +38,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ./client
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name == 'workflow_dispatch' }}
           tags: |
             ghcr.io/alezoex/outfitstyle-frontend:latest
             ghcr.io/alezoex/outfitstyle-frontend:${{ github.sha }}
@@ -54,7 +53,7 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
 
     steps:
       - name: Checkout repository

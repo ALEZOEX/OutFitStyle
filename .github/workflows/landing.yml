@@ -1,17 +1,15 @@
 name: Landing CI/CD
 
+# Hosting is offline. Publish images and deploy only on an explicit run.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'landing/**'
-      - 'k8s/landing-deployment.yaml'
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
   build-and-push:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
