@@ -28,9 +28,9 @@ FROM alpine:3.23
 ENV LANG=ru_RU.UTF-8
 ENV LC_ALL=ru_RU.UTF-8
 
-# Установить ca-certificates для HTTPS и обновить zlib
-RUN apk --no-cache add ca-certificates && \
-    apk upgrade --no-cache zlib
+# Получить исправления пакетов базового образа из текущей ветки Alpine.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates
 
 WORKDIR /app/
 
